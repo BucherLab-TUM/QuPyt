@@ -860,6 +860,226 @@ class MockGenerator(Synchroniser):
 
 class PulseBlaster(Synchroniser):
     """
+    Synchroniser implementation for SpinCore PulseBlasterESR-PRO boards
+    (e.g., PBESR-PRO-500-PCI, Firmware ID 17-16).
+
+    Handles instruction quantization, Short-Pulse control bits (bits 21-23),
+    and sequence programming via SpinAPI.
+    """
+
+    # Mapping from clock-cycle count (1..5) to SpinCore Short-Pulse flag bits (bits 23-21).
+    # For standard instructions (>= 6 clock cycles), bits 23-21 must be set to spapi.ON (0xE00000).
+    SHORT_PULSE_FLAGS: Dict[int, int] = {
+        1: spapi.ONE_PERIOD,    # 0x200000 -> 1 clock period  (2 ns @ 500 MHz)
+        2: spapi.TWO_PERIOD,    # 0x400000 -> 2 clock periods (4 ns @ 500 MHz)
+        3: spapi.THREE_PERIOD,  # 0x600000 -> 3 clock periods (6 ns @ 500 MHz)
+        4: spapi.FOUR_PERIOD,   # 0x800000 -> 4 clock periods (8 ns @ 500 MHz)
+        5: spapi.FIVE_PERIOD,   # 0xA00000 -> 5 clock periods (10 ns @ 500 MHz)
+    }
+
+    def __init__(
+        self, configuration: Dict[str, Any], channel_mapping: Dict[str, Any]
+    ) -> None:
+        """
+        Configure the PB board core clock frequency, minimum instruction
+        clock cycles, and PB channel connections.
+        """
+        if spapi is None:
+            raise RuntimeError(
+                "This class requires 'spinapi' by SpinCore to be installed and functional"
+            )
+        self.device_type: str = "PulseBlaster"
+        self.samprate: float = 500.0  # Core clock in MHz (1 cycle = 2 ns)
+        # PBESR-PRO-500 requires 6 clock cycles (12 ns) for standard instructions;
+        # 1 to 5 cycles (2-10 ns) are handled via the Short-Pulse feature.
+        self.pb_min_instr_clk_cycles: int = 6
+        self.channel_mapping = channel_mapping
+
+        Synchroniser.__init__(self)
+        self.attribute_map["sampling_rate"] = self._set_sampling_rate_attribute
+        self.attribute_map["min_instr_clk_cycles"] = self._set_min_instr_clk_cycles
+        self.initial_configuration_dict = configuration
+        if configuration is not None:
+            self._update_from_configuration(configuration)
+
+    def __repr__(self) -> str:
+        return (
+            f"PulseBlaster(configuration: {self.initial_configuration_dict}, "
+            f"channel_mapping: {self.channel_mapping})"
+        )
+
+    def __str__(self) -> str:
+        return (
+            f"Synchronizer of type PulseBlaster(configuration: {self.initial_configuration_dict}, "
+            f"channel_mapping: {self.channel_mapping})"
+        )
+
+    def open(self) -> None:
+        """Initialize the PulseBlaster hardware and set its core clock."""
+        self.configure_pb()
+
+    def load_sequence(self) -> None:
+        """Compile the YAML sequence into bitmasks/durations and upload to the board."""
+        yaml_sequence_transpiler = PulseBlasterSequence(self.channel_mapping)
+        yaml_sequence_transpiler.parse_pulse_sequence_file()
+        channel_bit_mask, pulse_duration_list = yaml_sequence_transpiler.compile()
+        self.program_pb(channel_bit_mask, pulse_duration_list)
+
+    def close(self) -> None:
+        """Release communication with the PulseBlaster board."""
+        status = spapi.pb_close()
+        self.error_catcher(status)
+
+    def run(self) -> None:
+        """Start execution of the programmed pulse sequence."""
+        status = spapi.pb_start()
+        self.error_catcher(status)
+        print(colored("Started execution of Pulseblaster card pulse program!", "green"))
+
+    def trigger(self) -> None:
+        """Trigger execution of the programmed pulse sequence."""
+        status = spapi.pb_start()
+        self.error_catcher(status)
+        print(colored("Started execution of Pulseblaster card pulse program!", "green"))
+
+    def stop(self) -> None:
+        """Stop execution of the pulse sequence and reset TTL outputs to LOW."""
+        status = spapi.pb_stop()
+        self.error_catcher(status)
+        print(colored("Stopped execution of Pulseblaster card pulse program!", "green"))
+
+    def error_catcher(self, status: int) -> None:
+        """Check SpinAPI return codes (< 0 indicates an error) and exit on failure."""
+        if status < 0:
+            print("Error: ", spapi.pb_get_error())
+            sys.exit()
+
+    def configure_pb(self) -> None:
+        """Initialize the PulseBlaster board and configure the core clock frequency."""
+        spapi.pb_set_debug(0)
+        status = spapi.pb_init()
+        self.error_catcher(status)
+        spapi.pb_core_clock(self.samprate)
+
+    def _quantize_duration_and_flags(
+        self, raw_bitmask: int, pulse_duration_us: float
+    ) -> Tuple[int, float]:
+        """
+        Convert a requested pulse duration (in microseconds) to the nearest
+        integer number of clock cycles (using round-to-even) and attach the
+        required PulseBlaster control bits (bits 21-23).
+
+        Parameters
+        ----------
+        raw_bitmask : int
+            Output TTL channel bitmask (bits 0-20).
+        pulse_duration_us : float
+            Requested instruction duration in microseconds.
+
+        Returns
+        -------
+        Tuple[int, float]
+            (full_flag_word, hardware_duration_us) to pass to pb_inst_pbonly.
+        """
+        # Clock period in microseconds (e.g., 1 / 500 MHz = 0.002 us = 2 ns)
+        clk_period_us = 1.0 / self.samprate
+        min_instr_us = self.pb_min_instr_clk_cycles * clk_period_us
+
+        # Quantize duration to nearest integer clock cycle (round-half-to-even)
+        clk_cycles = max(1, round(pulse_duration_us * self.samprate))
+        snapped_duration_us = clk_cycles * clk_period_us
+
+        if not np.isclose(pulse_duration_us, snapped_duration_us, rtol=0, atol=1e-9):
+            logging.warning(
+                f"Pulse duration {pulse_duration_us} us is not an integer multiple of "
+                f"{clk_period_us * 1e3:.1f} ns ({clk_cycles} cycles). "
+                f"Rounded to {snapped_duration_us} us."
+            )
+
+        if clk_cycles < self.pb_min_instr_clk_cycles:
+            # Short-Pulse mode (1..5 clock cycles):
+            # Bits 23-21 encode the active pulse width in clock periods, while the
+            # hardware instruction length is held at the minimum instruction duration.
+            short_pulse_bits = self.SHORT_PULSE_FLAGS[clk_cycles]
+            full_flags = raw_bitmask | short_pulse_bits
+            hw_duration_us = min_instr_us
+        else:
+            # Normal mode (>= 6 clock cycles):
+            # Bits 23-21 must be 111 (spapi.ON = 0xE00000) so outputs stay enabled
+            # for the entire instruction duration.
+            full_flags = raw_bitmask | spapi.ON
+            hw_duration_us = snapped_duration_us
+
+        return full_flags, hw_duration_us
+
+    def program_pb(
+        self, channel_bit_masks: List[int], pulse_duration_list: List[float]
+    ) -> None:
+        """
+        Program the PulseBlaster instruction memory from compiled channel
+        bitmasks and durations (in microseconds).
+        """
+        self.start_programming()
+
+        min_instr_us = self.pb_min_instr_clk_cycles / self.samprate
+        num_instructions = len(channel_bit_masks)
+        start_instr_num = 0
+
+        for i, (raw_bitmask, pulse_duration_us) in enumerate(
+            zip(channel_bit_masks, pulse_duration_list)
+        ):
+            full_flags, hw_duration_us = self._quantize_duration_and_flags(
+                raw_bitmask, pulse_duration_us
+            )
+
+            # Determine instruction opcode:
+            # First and intermediate steps CONTINUE; final step BRANCHes back to start.
+            if i == num_instructions - 1:
+                opcode = spapi.Inst.BRANCH
+                inst_data = start_instr_num
+            else:
+                opcode = spapi.Inst.CONTINUE
+                inst_data = 0
+
+            # SpinAPI expects duration in nanoseconds (hw_duration_us * spapi.us)
+            status = spapi.pb_inst_pbonly(
+                full_flags,
+                opcode,
+                inst_data,
+                hw_duration_us * spapi.us,
+            )
+            self.error_catcher(status)
+
+            if i == 0:
+                start_instr_num = status
+
+        # Append final STOP instruction (12 ns at 500 MHz)
+        status = spapi.pb_inst_pbonly(
+            0, spapi.Inst.STOP, 0, min_instr_us * spapi.us
+        )
+        self.error_catcher(status)
+
+        self.stop_programming()
+        print(colored("Pulse sequence is loaded to Pulseblaster card!", "green"))
+
+    def start_programming(self) -> None:
+        """Begin writing instructions to PulseBlaster pulse program memory."""
+        status = spapi.pb_start_programming(spapi.PULSE_PROGRAM)
+        self.error_catcher(status)
+
+    def stop_programming(self) -> None:
+        """Finish writing instructions to PulseBlaster pulse program memory."""
+        status = spapi.pb_stop_programming()
+        self.error_catcher(status)
+
+    def _set_sampling_rate_attribute(self, samprate: float) -> None:
+        self.samprate = float(samprate)
+
+    def _set_min_instr_clk_cycles(self, clk_cycles: int) -> None:
+        self.pb_min_instr_clk_cycles = int(clk_cycles)
+
+"""class PulseBlaster(Synchroniser):
+    
     Class to represent PulseBlaster card.
 
     Attributes
@@ -914,23 +1134,23 @@ class PulseBlaster(Synchroniser):
     stop():
         Stops the execution of the Pulse Program and closes
         the communication. TTL outputs will return to zero.
-    """
+    
 
     def __init__(
         self, configuration: Dict[str, Any], channel_mapping: Dict[str, Any]
     ) -> None:
-        """
+        
         Configure the PB board core clock frequency,
         minimum instruction clock cycle and PB channel connections.
 
-        """
+        
         if spapi is None:
             raise RuntimeError(
                 "This class requires 'spinapi' by SpinCore to be installed and functional"
             )
         self.device_type: str = "PulseBlaster"
         self.samprate: float = 500  # MHz
-        self.pb_min_instr_clk_cycles = 5
+        self.pb_min_instr_clk_cycles = 6 # According to manifacturer
         self.channel_mapping = channel_mapping
         Synchroniser.__init__(self)
         self.attribute_map["sampling_rate"] = self._set_sampling_rate_attribute
@@ -955,20 +1175,20 @@ class PulseBlaster(Synchroniser):
         self.program_pb(channel_bit_mask, pulse_duration_list)
 
     def close(self) -> None:
-        """
+        
         Releases the PulseBlasterESR-PRO board
         and check the current status of PB board.
-        """
+        
         # Close the communication with the PB board
         status = spapi.pb_close()
         self.error_catcher(status)
 
     def run(self) -> None:
-        """
+        
         Triggers/starts the execution of the Pulse Program
         and closes communication with the board.
         However, Pulse Program execution will continue.
-        """
+        
         # Returns a 0 on success or a negative number on an error.
         status = spapi.pb_start()
         self.error_catcher(status)
@@ -980,17 +1200,17 @@ class PulseBlaster(Synchroniser):
         print(colored("Started execution of Pulseblaster card pulse program!", "green"))
 
     def stop(self) -> None:
-        """
+        
         Stops the execution of the Pulse Program and closes the
         communication. TTL outputs will return to zero.
-        """
+        
         # Returns a 0 on success or a negative number on an error.
         status = spapi.pb_stop()
         self.error_catcher(status)
         print(colored("Stopped execution of Pulseblaster card pulse program!", "green"))
 
     def error_catcher(self, status: int) -> None:
-        """
+        
         Checks the status of the PulseBlasterESR.
         PB returns a negative number on an error,
         and 0 or the instruction number on success.
@@ -998,16 +1218,16 @@ class PulseBlaster(Synchroniser):
 
         Parameters:
             int status: current status of PB board
-        """
+        
         if status < 0:
             print("Error: ", spapi.pb_get_error())
             sys.exit()
 
     def configure_pb(self) -> None:
-        """
+        
         Initializes the PulseBlasterESR-PRO board and set
         the core clock frequency of the board.
-        """
+        
         # 1 - Enable the spincore log file, appears as log.txt in current working directory
         spapi.pb_set_debug(0)
         # Initializing communication with the PulseBlasterESR-PRO board
@@ -1018,7 +1238,7 @@ class PulseBlaster(Synchroniser):
         spapi.pb_core_clock(self.samprate)
 
     def pb_inst_pbonly(flags, instruction, instruction_data, pulse_length):
-        """
+        
         Create single instruction to send to the pulse program. It returns a negative number on an error, or the instruction number upon success.
         If the function returns -99, an invalid parameter was passed to the function.
 
@@ -1033,7 +1253,7 @@ class PulseBlaster(Synchroniser):
 
         Returns:
             int status: current PB board status
-        """
+        
         return spapi.spinapi.pb_inst_pbonly(
             ct.c_uint(flags),
             ct.c_int(instruction),
@@ -1055,11 +1275,11 @@ class PulseBlaster(Synchroniser):
     def program_pb(
         self, channel_bit_masks: List[int], pulse_duration_list: List[float]
     ) -> None:
-        """
+        
         Program the PB pulse program memory by sending instructions
         for each channel bit mask and corresponding pulse duration.
         Channel bit mask can be a decimal, hexadecimal or binary.
-        """
+        
         self.start_programming()
 
         # Send instructions to the pulse program
@@ -1069,6 +1289,7 @@ class PulseBlaster(Synchroniser):
         for i, pulse_duration in zip(
             range(len(channel_bit_masks)), pulse_duration_list
         ):
+            print(f"Pulse_duration_input = {pulse_duration}")
             # All pulse duration checks in mus.
             if pulse_duration >= 0.01:
                 channel_bit_mask = channel_bit_masks[i]
@@ -1107,7 +1328,7 @@ class PulseBlaster(Synchroniser):
 
                 # Shortest minimum instruction time is 5 clock periods
                 # i.e. 10 ns for 500 MHz
-                pulse_duration = self.pb_min_instr_clk_cycles
+                #pulse_duration = self.pb_min_instr_clk_cycles
 
             # Time resolution of PulseBlaster, given by 1/(clock frequency):
             # t_min = 1e3/self.samprate  # in ns
@@ -1139,27 +1360,30 @@ class PulseBlaster(Synchroniser):
                     pulse_duration * t_min * spapi.us,
                 )
                 self.error_catcher(status)
-
+            
+            print(f"Pulse_duration_output = {pulse_duration}")
+            
         status = spapi.pb_inst_pbonly(
             0, spapi.Inst.STOP, 0, self.pb_min_instr_clk_cycles * t_min * spapi.us
         )
         self.error_catcher(status)
 
         self.stop_programming()
+       
         print(colored("Pulse sequence is loaded to Pulseblaster card!", "green"))
 
     def start_programming(self) -> None:
-        """
+        
         Starts the programming of PB pulse program
-        """
+        
         # Returns a 0 on success or a negative number on an error.
         status = spapi.pb_start_programming(spapi.PULSE_PROGRAM)
         self.error_catcher(status)
 
     def stop_programming(self) -> None:
-        """
+        
         Stops the programming of PB pulse program
-        """
+        
         status = (
             spapi.pb_stop_programming()
         )  # Returns a 0 on success or a negative number on an error.
@@ -1172,3 +1396,4 @@ class PulseBlaster(Synchroniser):
         # Minimum instruction time, in clock periods
         # (5 clk cycles or 10 ns for 500 MHz)
         self.pb_min_instr_clk_cycles = clk_cycles
+"""
